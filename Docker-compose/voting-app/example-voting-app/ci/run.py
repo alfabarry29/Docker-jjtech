@@ -56,7 +56,26 @@ def architecture(name):
 
 
 def environment(static_only):
+    output = {}
+    state = {'commit': None, 'runner_architecture': platform.machine(),
+             'runner_os': platform.platform(), 'platform': q.ARCH,
+             'runner_arch': os.environ.get('RUNNER_ARCH'),
+             'run': {k: os.environ.get(k) for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT',
+                                                    'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
+                                                    'GITHUB_REPOSITORY', 'GITHUB_JOB')},
+             'tools': output, 'static_only': static_only}
+    q.save('environment', state)
     checkout = q.call(['git', 'rev-parse', 'HEAD']).stdout.strip()
+    state['commit'] = checkout
+    commands = (['docker', 'version'], ['docker', 'compose', 'version'], ['docker', 'buildx', 'version'],
+                ['docker', 'info', '--format', '{{.NCPU}} CPUs, {{.MemTotal}} bytes'], ['df', '-h', '.'])
+    if not static_only:
+        commands += (['trivy', '--version'],)
+    for args in commands:
+        result = q.call(args, check=False)
+        output['scanner' if args[0] == 'trivy' else ' '.join(args)] = result.stdout
+        q.save('environment', state)
+        assert result.returncode == 0, (args, result.returncode)
     if os.environ.get('GITHUB_ACTIONS') == 'true':
         assert checkout == os.environ['GITHUB_SHA']
         assert platform.system() == 'Linux'
@@ -66,9 +85,6 @@ def environment(static_only):
     assert architecture(platform.machine()) == q.ARCH.split('/')[-1]
     docker_arch = q.call(['docker', 'info', '--format', '{{.OSType}}/{{.Architecture}}']).stdout.strip().split('/')
     assert docker_arch[0] == 'linux' and architecture(docker_arch[1]) == q.ARCH.split('/')[-1]
-    commands = (['docker', 'version'], ['docker', 'compose', 'version'], ['docker', 'buildx', 'version'],
-                ['docker', 'info', '--format', '{{.NCPU}} CPUs, {{.MemTotal}} bytes'], ['df', '-h', '.'])
-    output = { ' '.join(args): q.call(args).stdout for args in commands}
     for command, flags in (
         (['docker', 'compose', 'config'], ('--format', '--quiet')),
         (['docker', 'compose', 'up'], ('--pull', '--no-build', '--force-recreate')),
@@ -76,16 +92,11 @@ def environment(static_only):
         (['docker', 'image', 'save'], ('--platform',)),
     ):
         help_text = q.call([*command, '--help']).stdout
-        assert all(flag in help_text for flag in flags), command
-        output[' '.join(command) + ' flags'] = flags
-    if not static_only:
-        output['scanner'] = q.call(['trivy', '--version']).stdout
-    q.save('environment', {'commit': checkout, 'runner_architecture': platform.machine(),
-                          'runner_os': platform.platform(), 'platform': q.ARCH,
-                          'run': {k: os.environ.get(k) for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT',
-                                                                 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
-                                                                 'GITHUB_REPOSITORY', 'GITHUB_JOB')},
-                          'tools': output, 'static_only': static_only})
+        supported = tuple(flag for flag in flags if re.search(
+            r'(?<![\w-])' + re.escape(flag) + r'(?![\w-])', help_text))
+        output[' '.join(command) + ' flags'] = supported
+        q.save('environment', state)
+        assert supported == flags, (command, sorted(set(flags) - set(supported)))
 
 
 def static_checks():
@@ -116,22 +127,29 @@ def static_checks():
     q.save('static-checks', {'compose': models, 'swarm_parser': 'PASS', 'seed': 'PASS', 'development': 'PASS'})
 
 
-def exported_manifest(reference, digest):
-    # Some Buildx exporters omit containerimage.config.digest. Read the exact
-    # content-addressed manifest locally instead of treating Engine Id as config.
-    command = ['docker', 'image', 'save', '--platform', q.ARCH, reference]
-    path = 'blobs/sha256/' + digest.split(':', 1)[1]
-    manifest = None
-    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+def image_digest(value):
+    assert isinstance(value, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', value), 'Invalid image digest'
+    return value
+
+
+def exported_metadata(reference, digests, platform_only):
+    paths = {'blobs/sha256/' + image_digest(value)[7:]: value for value in digests}
+    command = ['docker', 'image', 'save']
+    if platform_only:
+        command += ['--platform', q.ARCH]
+    found = {}
+    with subprocess.Popen([*command, reference], stdout=subprocess.PIPE) as proc:
         with tarfile.open(fileobj=proc.stdout, mode='r|*') as archive:
             for member in archive:
-                if member.name == path:
+                if member.name in paths:
+                    expected = paths[member.name]
+                    assert expected not in found and member.isfile(), 'Ambiguous image metadata entry'
                     raw = archive.extractfile(member).read()
-                    assert 'sha256:' + hashlib.sha256(raw).hexdigest() == digest
-                    manifest = json.loads(raw)
-        assert proc.wait() == 0
-    assert manifest is not None, (reference, digest)
-    return manifest
+                    assert 'sha256:' + hashlib.sha256(raw).hexdigest() == expected
+                    found[expected] = json.loads(raw)
+        assert proc.wait() == 0, 'Docker image export failed'
+    assert found.keys() == set(digests), 'Required image metadata unavailable in the local export'
+    return found
 
 
 def image_record(ref, build=None):
@@ -142,21 +160,48 @@ def image_record(ref, build=None):
               'os': info['Os'], 'repo_digests': info.get('RepoDigests') or [], 'size': info['Size'],
               'runtime_user': info['Config'].get('User', ''), 'diff_ids': info['RootFS']['Layers'],
               'engine_descriptor': descriptor}
-    if build is not None:
-        output = build['containerimage.digest']
-        media_type = build['containerimage.descriptor']['mediaType']
-        assert build['containerimage.descriptor']['digest'] == output
-        is_index = any(x in media_type for x in ('image.index', 'manifest.list'))
-        if not is_index and descriptor.get('digest'):
-            assert descriptor['digest'] == output
-        child = descriptor.get('digest') if is_index else output
-        assert child, 'The native platform descriptor is required for an image index'
-        config = build.get('containerimage.config.digest')
-        if not config:
-            config = exported_manifest(ref, child)['config']['digest']
+    if build is None:
+        return record
+    output = image_digest(build['containerimage.digest'])
+    engine_id = image_digest(info['Id'])
+    if 'containerimage.descriptor' not in build:
+        # Classic --load exposes a configuration digest as the export digest.
+        config = image_digest(build['containerimage.config.digest'])
+        assert output == config == engine_id, 'Classic export and Engine configuration disagree'
         record.update(configuration_digest=config, export_digest=output,
-                      platform_manifest=child, index_digest=output if is_index else None)
-        assert info['Id'] in {config, output, record['platform_manifest']}
+                      platform_manifest=None, index_digest=None)
+        return record
+
+    export = build['containerimage.descriptor']
+    assert image_digest(export['digest']) == output, 'Buildx descriptor and export digest disagree'
+    media_type = export['mediaType']
+    index_types = ('application/vnd.oci.image.index.v1+json',
+                   'application/vnd.docker.distribution.manifest.list.v2+json')
+    manifest_types = ('application/vnd.oci.image.manifest.v1+json',
+                      'application/vnd.docker.distribution.manifest.v2+json')
+    assert media_type in (*index_types, *manifest_types), 'Unsupported image descriptor type'
+    is_index = media_type in index_types
+    child = image_digest(descriptor['digest']) if is_index else output
+    if not is_index and descriptor:
+        assert image_digest(descriptor['digest']) == child, 'Engine manifest differs from Buildx output'
+    metadata = exported_metadata(ref, (output, child) if is_index else (child,), not is_index)
+    if is_index:
+        os_name, arch = q.ARCH.split('/')
+        native = [row for row in metadata[output]['manifests']
+                  if row.get('mediaType') in manifest_types
+                  and row.get('platform', {}).get('os') == os_name
+                  and row.get('platform', {}).get('architecture') == arch]
+        assert len(native) == 1 and native[0]['digest'] == child, 'Index does not select the inspected native manifest'
+    expected_manifest_type = native[0]['mediaType'] if is_index else media_type
+    assert metadata[child].get('mediaType', expected_manifest_type) == expected_manifest_type, (
+        'Exported manifest and descriptor media types disagree')
+    config = image_digest(metadata[child]['config']['digest'])
+    if 'containerimage.config.digest' in build:
+        assert image_digest(build['containerimage.config.digest']) == config, 'Buildx and manifest configuration disagree'
+    # Engine versions may identify the image by config, native manifest, or index.
+    assert engine_id in {config, child, output}, 'Engine image ID does not match the verified export'
+    record.update(configuration_digest=config, export_digest=output,
+                  platform_manifest=child, index_digest=output if is_index else None)
     return record
 
 
