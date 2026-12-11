@@ -41,10 +41,18 @@ jobs:
           mkdir -p "$CI_EVIDENCE"
           printf 'CI_EVIDENCE=%s\nTRIVY_BIN_DIR=%s\n' "$CI_EVIDENCE" "$RUNNER_TEMP/jjtech-voting-bin" >> "$GITHUB_ENV"
           printf '%s\n' "$GITHUB_SHA" > "$CI_EVIDENCE/requested-commit.txt"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
+      - name: Check out the exact event commit
+        timeout-minutes: 5
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          # Credential cleanup in actions/checkout traverses the unmapped sibling gitlink.
+          git init --quiet
+          git -c credential.helper= fetch --quiet --no-tags --no-recurse-submodules --depth=2 \
+            https://github.com/alfabarry29/Docker-jjtech.git "$GITHUB_SHA"
+          git -c submodule.recurse=false checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse --verify HEAD^ > /dev/null
       - name: Install checksum-pinned native Trivy
         timeout-minutes: 4
         run: |
