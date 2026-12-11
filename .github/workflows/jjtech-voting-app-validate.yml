@@ -1,0 +1,82 @@
+name: Validate JJTech Voting App
+
+on:
+  push:
+    paths:
+      - Docker-compose/docker-compose.yaml
+      - Docker-compose/docker-compose1/**
+      - Docker-compose/voting-app/example-voting-app/**
+      - .github/workflows/jjtech-voting-app-validate.yml
+  pull_request:
+    paths:
+      - Docker-compose/docker-compose.yaml
+      - Docker-compose/docker-compose1/**
+      - Docker-compose/voting-app/example-voting-app/**
+      - .github/workflows/jjtech-voting-app-validate.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: JJTech Voting App (linux/${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 85
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    env:
+      CI_ARCH: ${{ matrix.arch }}
+      CI_SCRIPT_DIR: Docker-compose/voting-app/example-voting-app/ci
+    steps:
+      - name: Initialize evidence
+        run: |
+          CI_EVIDENCE="$RUNNER_TEMP/jjtech-voting-evidence"
+          mkdir -p "$CI_EVIDENCE"
+          printf 'CI_EVIDENCE=%s\nTRIVY_BIN_DIR=%s\n' "$CI_EVIDENCE" "$RUNNER_TEMP/jjtech-voting-bin" >> "$GITHUB_ENV"
+          printf '%s\n' "$GITHUB_SHA" > "$CI_EVIDENCE/requested-commit.txt"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install checksum-pinned native Trivy
+        timeout-minutes: 4
+        run: |
+          bash "$CI_SCRIPT_DIR/install-trivy.sh" > "$CI_EVIDENCE/install-trivy.log" 2>&1
+          printf '%s\n' "$TRIVY_BIN_DIR" >> "$GITHUB_PATH"
+      - name: Verify, build, exercise and scan
+        timeout-minutes: 70
+        run: |
+          python3 -u "$CI_SCRIPT_DIR/run.py" qualify --arch "$CI_ARCH" --evidence "$CI_EVIDENCE" \
+            > "$CI_EVIDENCE/qualification.log" 2>&1
+      - name: Clean up owned test resources
+        if: always()
+        timeout-minutes: 5
+        run: |
+          if [[ -f "$CI_SCRIPT_DIR/run.py" ]]; then
+            python3 "$CI_SCRIPT_DIR/run.py" cleanup --evidence "$CI_EVIDENCE" \
+              > "$CI_EVIDENCE/cleanup.log" 2>&1
+          fi
+      - name: Checksum the evidence
+        if: always()
+        timeout-minutes: 3
+        run: |
+          cd "$CI_EVIDENCE"
+          manifest="$(mktemp "$RUNNER_TEMP/jjtech-sums.XXXXXX")"
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 -r sha256sum > "$manifest"
+          mv "$manifest" SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Archive qualification evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jjtech-voting-linux-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/jjtech-voting-evidence
+          if-no-files-found: error
+          retention-days: 14

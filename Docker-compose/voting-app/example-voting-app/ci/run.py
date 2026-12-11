@@ -1,0 +1,303 @@
+"""Native, local-image qualification for the vendored Voting App."""
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import platform
+import re
+import secrets
+import socket
+import subprocess
+import tarfile
+import tempfile
+import time
+
+import browser
+import migration
+import persistence
+import qualify as q
+import recovery
+import security
+
+MANIFESTS = ('docker-compose.yaml', 'docker-compose1/compose.yaml', 'docker-compose1/docker-compose.yml',
+             *(q.APP + name for name in ('docker-compose.yml', 'docker-compose.images.yml',
+                                          'docker-stack.yml', 'result/docker-compose.test.yml')))
+APP_FILE, TEST_FILE = MANIFESTS[3], MANIFESTS[-1]
+CORE = ('vote', 'result', 'worker', 'db', 'redis', 'seed')
+CONTEXTS = dict(zip((*CORE, 'sut'), ('vote', 'result', 'worker', 'postgres', 'redis', 'seed-data', 'result/tests')))
+PORTS = {
+    MANIFESTS[0]: [15000, 15001],
+    MANIFESTS[1]: [18081, 18082, 18585, 19000],
+    MANIFESTS[2]: [18080],
+    APP_FILE: [15002, 15003],
+    MANIFESTS[4]: [15004, 15005],
+    TEST_FILE: [],
+}
+LEGACY = {
+    'legacy-vote': 'dockersamples/examplevotingapp_vote@sha256:7102d3b952ec84e3541ee12e7217e320c52aed60b13501c3158f46376a907466',
+    'legacy-worker': 'dockersamples/examplevotingapp_worker@sha256:c8a8571065479c12567e8e440836e543d185c678cd4781a32b100f71e8f39c86',
+}
+KINDS = ('container', 'network', 'volume', 'image')
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def resources():
+    return {kind: sorted({row['Name' if kind == 'volume' else 'ID'] for row in q.rows(kind)})
+            for kind in KINDS}
+
+
+def architecture(name):
+    return {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(name, name)
+
+
+def environment(static_only):
+    checkout = q.call(['git', 'rev-parse', 'HEAD']).stdout.strip()
+    if os.environ.get('GITHUB_ACTIONS') == 'true':
+        assert checkout == os.environ['GITHUB_SHA']
+        assert platform.system() == 'Linux'
+        assert architecture(os.environ['RUNNER_ARCH'].lower()) in ('arm64', 'x64')
+        assert {'arm64': 'arm64', 'x64': 'amd64'}[os.environ['RUNNER_ARCH'].lower()] == q.ARCH.split('/')[-1]
+        assert not q.call(['git', 'status', '--porcelain', '--untracked-files=no']).stdout.strip()
+    assert architecture(platform.machine()) == q.ARCH.split('/')[-1]
+    docker_arch = q.call(['docker', 'info', '--format', '{{.OSType}}/{{.Architecture}}']).stdout.strip().split('/')
+    assert docker_arch[0] == 'linux' and architecture(docker_arch[1]) == q.ARCH.split('/')[-1]
+    commands = (['docker', 'version'], ['docker', 'compose', 'version'], ['docker', 'buildx', 'version'],
+                ['docker', 'info', '--format', '{{.NCPU}} CPUs, {{.MemTotal}} bytes'], ['df', '-h', '.'])
+    output = { ' '.join(args): q.call(args).stdout for args in commands}
+    for command, flags in (
+        (['docker', 'compose', 'config'], ('--format', '--quiet')),
+        (['docker', 'compose', 'up'], ('--pull', '--no-build', '--force-recreate')),
+        (['docker', 'buildx', 'build'], ('--metadata-file', '--load', '--platform')),
+        (['docker', 'image', 'save'], ('--platform',)),
+        (['docker', 'image', 'inspect'], ('--platform',)),
+    ):
+        help_text = q.call([*command, '--help']).stdout
+        assert all(flag in help_text for flag in flags), command
+        output[' '.join(command) + ' flags'] = flags
+    if not static_only:
+        output['scanner'] = q.call(['trivy', '--version']).stdout
+    q.save('environment', {'commit': checkout, 'runner_architecture': platform.machine(),
+                          'runner_os': platform.platform(), 'platform': q.ARCH,
+                          'run': {k: os.environ.get(k) for k in ('GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT',
+                                                                 'GITHUB_WORKFLOW_REF', 'GITHUB_WORKFLOW_SHA',
+                                                                 'GITHUB_REPOSITORY', 'GITHUB_JOB')},
+                          'tools': output, 'static_only': static_only})
+
+
+def static_checks():
+    models = {}
+    for manifest in MANIFESTS:
+        q.call(['docker', 'compose', '-f', manifest, 'config', '--quiet'], safe=True)
+        if manifest.endswith('docker-stack.yml'):
+            q.call(['docker', 'stack', 'config', '--compose-file', manifest])
+            continue
+        model = q.compose_model(manifest)
+        services = model['services']
+        bindings = []
+        for service in services.values():
+            for port in service.get('ports', []):
+                assert port['host_ip'] == '127.0.0.1', manifest
+                bindings.append(int(port['published']))
+            for dependency, config in service.get('depends_on', {}).items():
+                if config['condition'] == 'service_healthy':
+                    assert services[dependency].get('healthcheck', {}).get('test'), (manifest, dependency)
+        assert sorted(bindings) == PORTS[manifest], (manifest, bindings)
+        models[manifest] = {'ports': sorted(bindings), 'services': sorted(services)}
+    q.call(['docker', 'compose', '-f', APP_FILE, '--profile', 'seed', 'config', '--quiet'], safe=True)
+    dev = q.compose_model(APP_FILE, q.APP + 'docker-compose.dev.yml')
+    assert all(dev['services'][name]['build']['target'] == 'dev' for name in ('vote', 'result'))
+    assert dev['services']['seed']['profiles'] == ['seed']
+    q.call(['git', 'diff', '--check', 'HEAD', '--', 'Docker-compose'], safe=True)
+    q.call(['git', 'diff', '--check', 'HEAD^', 'HEAD'], safe=True)
+    q.save('static-checks', {'compose': models, 'swarm_parser': 'PASS', 'seed': 'PASS', 'development': 'PASS'})
+
+
+def exported_manifest(reference, digest):
+    # Some Buildx exporters omit containerimage.config.digest. Read the exact
+    # content-addressed manifest locally instead of treating Engine Id as config.
+    command = ['docker', 'image', 'save', '--platform', q.ARCH, reference]
+    path = 'blobs/sha256/' + digest.split(':', 1)[1]
+    manifest = None
+    with subprocess.Popen(command, stdout=subprocess.PIPE) as proc:
+        with tarfile.open(fileobj=proc.stdout, mode='r|*') as archive:
+            for member in archive:
+                if member.name == path:
+                    raw = archive.extractfile(member).read()
+                    assert 'sha256:' + hashlib.sha256(raw).hexdigest() == digest
+                    manifest = json.loads(raw)
+        assert proc.wait() == 0
+    assert manifest is not None, (reference, digest)
+    return manifest
+
+
+def image_record(ref, build=None):
+    info = q.inspect('image', ref)
+    assert info['Os'] + '/' + info['Architecture'] == q.ARCH
+    descriptor = info.get('Descriptor') or {}
+    record = {'reference': ref, 'engine_id': info['Id'], 'architecture': info['Architecture'],
+              'os': info['Os'], 'repo_digests': info.get('RepoDigests') or [], 'size': info['Size'],
+              'runtime_user': info['Config'].get('User', ''), 'diff_ids': info['RootFS']['Layers'],
+              'engine_descriptor': descriptor}
+    if build is not None:
+        output = build['containerimage.digest']
+        media_type = build['containerimage.descriptor']['mediaType']
+        assert build['containerimage.descriptor']['digest'] == output
+        is_index = any(x in media_type for x in ('image.index', 'manifest.list'))
+        if not is_index and descriptor.get('digest'):
+            assert descriptor['digest'] == output
+        child = descriptor.get('digest') if is_index else output
+        assert child, 'The native platform descriptor is required for an image index'
+        config = build.get('containerimage.config.digest')
+        if not config:
+            config = exported_manifest(ref, child)['config']['digest']
+        record.update(configuration_digest=config, export_digest=output,
+                      platform_manifest=child, index_digest=output if is_index else None)
+        assert info['Id'] in {config, output, record['platform_manifest']}
+    return record
+
+
+def build_images():
+    for service, relative in CONTEXTS.items():
+        context = q.LAB / q.APP / relative
+        ref = q.RUN + '-' + service + ':ci'
+        meta = q.E / ('build-' + service + '.json')
+        files = {}
+        for name in q.call(['git', 'ls-files', '-z', '--', q.APP + relative + '/']).stdout.split('\0'):
+            if name:
+                file = q.LAB / name
+                files[str(file.relative_to(context))] = digest(file)
+        started = time.monotonic()
+        q.call(['docker', 'buildx', 'build', '--load', '--platform', q.ARCH,
+                '--provenance=false', '--sbom=false', '--metadata-file', str(meta),
+                '--label', q.OWN + '=' + q.RUN, '--progress', 'plain', '--tag', ref, str(context)],
+               limit=720, safe=True)
+        record = image_record(ref, json.loads(meta.read_text()))
+        record.update(build_seconds=round(time.monotonic() - started, 2), context=relative,
+                      inputs=files, target='Dockerfile default final stage',
+                      from_instructions=[line for line in (context/'Dockerfile').read_text().splitlines()
+                                         if line.startswith('FROM ')])
+        q.IMAGES[service] = record
+        q.save('images', q.IMAGES)
+        if service == 'sut':
+            pins = re.findall(r'^ADD --checksum=sha256:([a-f0-9]{64}) (https://[^ ]+) /tmp/browser.zip$',
+                              (context/'Dockerfile').read_text(), re.M)
+            platform_name = {'arm64': 'linux-arm64', 'amd64': 'linux64'}[record['architecture']]
+            matches = [{'sha256': checksum, 'url': url} for checksum, url in pins
+                       if url.endswith(f'/{platform_name}/chrome-headless-shell-{platform_name}.zip')]
+            assert len(matches) == 1, 'Expected one pinned Stable browser archive for the native platform'
+            q.save('browser-archive', {'platform': q.ARCH, 'configuration_digest': record['configuration_digest'],
+                                       'archive': matches[0]})
+
+
+
+def migration_test():
+    # The pinned upstream worker expects the historical test credential.
+    # Give the fresh migration stack a separate file and volume.
+    previous = os.environ['POSTGRES_PASSWORD_PATH']
+    secret = q.P / 'legacy-postgres'
+    secret.write_text('postgres\n')
+    secret.chmod(0o444)
+    os.environ['POSTGRES_PASSWORD_PATH'] = str(secret)
+    try:
+        for service, reference in LEGACY.items():
+            if q.call(['docker', 'image', 'inspect', reference], check=False).returncode:
+                q.call(['docker', 'pull', '--platform', q.ARCH, reference], limit=240, safe=True)
+            q.IMAGES[service] = image_record(reference)
+        q.save('migration-fixtures', {service: q.IMAGES[service] for service in LEGACY})
+        q.execute(APP_FILE, migration.migration, (*CORE, *LEGACY), 'migration')
+    finally:
+        os.environ['POSTGRES_PASSWORD_PATH'] = previous
+
+
+def functional():
+    with socket.socket() as vote_port, socket.socket() as result_port:
+        vote_port.bind(('127.0.0.1', 15002))
+        result_port.bind(('127.0.0.1', 15003))
+    def core(stack):
+        recovery.test(stack)
+        persistence.verify(stack)
+    errors = []
+    for name, file, suite, services in (
+        ('core', APP_FILE, core, CORE),
+        ('browser', TEST_FILE, browser.browser, (*CORE, 'sut')),
+        ('migration', APP_FILE, migration.migration, (*CORE, *LEGACY)),
+    ):
+        try:
+            if name == 'migration':
+                migration_test()
+            else:
+                q.execute(file, suite, services, name)
+        except Exception as exc:
+            errors.append(f'{name}: {exc}')
+            q.save('functional-errors', errors)
+    if errors:
+        raise RuntimeError('One or more functional suites failed; see functional-errors.json')
+
+
+def cleanup():
+    for suffix in ('core', 'browser', 'migration'):
+        q.cleanup_project(q.RUN + '-' + suffix)
+    after = resources()
+    q.save('resource-preservation', {'after': after,
+                                    'missing': {kind: sorted(q.protected[kind] - set(after[kind])) for kind in KINDS}})
+    assert all(q.protected[kind] <= set(after[kind]) for kind in KINDS)
+
+
+def manifest():
+    rows = [f'{digest(path)}  {path.relative_to(q.E).as_posix()}\n'
+            for path in sorted(q.E.rglob('*')) if path.is_file() and path.name != 'SHA256SUMS']
+    (q.E/'SHA256SUMS').write_text(''.join(rows))
+    assert all(digest(q.E / row[66:].rstrip('\n')) == row[:64] for row in rows)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('mode', choices=('qualify', 'static', 'cleanup', 'manifest'))
+    parser.add_argument('--evidence', type=pathlib.Path, required=True)
+    parser.add_argument('--arch', choices=('arm64', 'amd64'))
+    args = parser.parse_args()
+    q.E = args.evidence.resolve()
+    q.E.mkdir(parents=True, exist_ok=True)
+    if args.mode == 'manifest':
+        manifest()
+        return
+    if args.mode == 'cleanup':
+        state = q.E/'run.json'
+        if state.is_file():
+            run = json.loads(state.read_text())
+            assert re.fullmatch(r'jjv-ci-[0-9a-f]{16}', run['owner'])
+            q.RUN = run['owner']
+            q.protected = {kind: set(ids) for kind, ids in run['protected'].items()}
+            cleanup()
+        return
+    assert args.arch, '--arch is required'
+    q.ARCH = 'linux/' + args.arch
+    q.RUN = 'jjv-ci-' + secrets.token_hex(8)
+    with tempfile.TemporaryDirectory(prefix='jjtech-voting-ci-') as directory:
+        q.P = pathlib.Path(directory)
+        password = q.P/'postgres'
+        password.write_text(secrets.token_hex(32) + '\n')
+        password.chmod(0o444)
+        os.environ['POSTGRES_PASSWORD_PATH'] = str(password)
+        os.environ['MYSQL_ROOT_PASSWORD_PATH'] = str(password)
+        environment(args.mode == 'static')
+        static_checks()
+        if args.mode == 'static':
+            return
+        before = resources()
+        q.protected = {kind: set(ids) for kind, ids in before.items()}
+        q.save('run', {'owner': q.RUN, 'protected': before})
+        build_images()
+        try:
+            functional()
+        finally:
+            security.scan({name: q.IMAGES[name] for name in CONTEXTS})
+
+
+if __name__ == '__main__':
+    main()
