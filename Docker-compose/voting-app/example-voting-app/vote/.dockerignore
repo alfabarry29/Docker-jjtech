@@ -1,0 +1,9 @@
+**
+!requirements.txt
+!app.py
+!queue_admin.py
+!templates/
+!templates/index.html
+!static/
+!static/stylesheets/
+!static/stylesheets/style.css

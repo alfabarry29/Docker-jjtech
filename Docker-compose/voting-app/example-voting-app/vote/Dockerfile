@@ -1,24 +1,21 @@
-# Using official python runtime base image
-FROM python:3.9-slim
-
-# add curl for healthcheck
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-    curl \
-    && rm -rf /var/lib/apt/lists/*
-
-# Set the application directory
-WORKDIR /app
-
-# Install our requirements.txt
-COPY requirements.txt /app/requirements.txt
-RUN pip install -r requirements.txt
-
-# Copy our code from the current folder to /app inside the container
-COPY . .
-
-# Make port 80 available for links and/or publish
+FROM python:3.11.18-alpine3.25@sha256:ba1173be64ff0075e656f190915238f68698a6586d20def3dcd7fd8e6c859542 AS base
+ENV python:3.11.18-alpine3.25@sha256:ba1173be64ff0075e656f190915238f68698a6586d20def3dcd7fd8e6c859542DONTWRITEBYTECODE=1
+RUN apk upgrade --no-cache && \
+    addgroup -g 10001 app && \
+    adduser -D -H -u 10001 -G app -s /sbin/nologin app
+WORKDIR /usr/local/app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt && pip uninstall -y setuptools
 EXPOSE 80
 
-# Define our command to be run when launching the container
+FROM base AS dev
+RUN pip install --no-cache-dir watchdog==7.1.1
+USER 10001:10001
+CMD ["python", "app.py"]
+
+FROM base AS final
+COPY app.py queue_admin.py ./
+COPY templates/ ./templates/
+COPY static/ ./static/
+USER 10001:10001
 CMD ["gunicorn", "app:app", "-b", "0.0.0.0:80", "--log-file", "-", "--access-logfile", "-", "--workers", "4", "--keep-alive", "0"]

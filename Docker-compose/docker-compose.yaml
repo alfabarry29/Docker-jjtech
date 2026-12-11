@@ -1,38 +1,62 @@
+name: jjtech-lab-root-vote
+
 # for running in docker compose with prebuilt images
 
 # version is now using "compose spec"
 # v2 and v3 are now combined!
 # docker-compose v1.27+ required
-version: '3'
 services:
   vote:
     image: dockersamples/examplevotingapp_vote
+    depends_on:
+      redis:
+        condition: service_healthy
     ports:
-      - "5000:80"
+      - "127.0.0.1:15000:80"
     networks:
       - front-tier
       - back-tier
 
   result:
     image: dockersamples/examplevotingapp_result 
+    depends_on:
+      db:
+        condition: service_healthy
     ports:
-      - "5001:80"
+      - "127.0.0.1:15001:80"
     networks:
       - front-tier
       - back-tier
 
   worker:
     image: dockersamples/examplevotingapp_worker 
+    depends_on:
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
     networks:
       - back-tier
 
   redis:
     image: redis:alpine
+    healthcheck:
+      test: ['CMD-SHELL', 'test "$$(redis-cli ping)" = PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     networks:
       - back-tier
 
   db:
     image: postgres:15-alpine
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -h 127.0.0.1 -U "$${POSTGRES_USER}" -d postgres']
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     environment:
       POSTGRES_USER: "postgres"
       POSTGRES_PASSWORD: "postgres"

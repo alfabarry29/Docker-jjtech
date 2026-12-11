@@ -1,8 +1,9 @@
-from flask import Flask, render_template, request, make_response, g
+from flask import Flask, abort, render_template, request, make_response, g
 from redis import Redis
+from redis.exceptions import RedisError
 import os
 import socket
-import random
+import secrets
 import json
 import logging
 
@@ -25,16 +26,23 @@ def get_redis():
 def hello():
     voter_id = request.cookies.get('voter_id')
     if not voter_id:
-        voter_id = hex(random.getrandbits(64))[2:-1]
+        voter_id = secrets.token_hex(16)
 
     vote = None
 
     if request.method == 'POST':
         redis = get_redis()
-        vote = request.form['vote']
+        vote = request.form.get('vote')
+        if vote not in ('a', 'b') or len(voter_id.encode('utf-16-le')) > 510 or '\0' in voter_id:
+            abort(400)
         app.logger.info('Received vote for %s', vote)
         data = json.dumps({'voter_id': voter_id, 'vote': vote})
-        redis.rpush('votes', data)
+        try:
+            redis.xadd('votes-stream', {'payload': data})
+        except RedisError:
+            app.logger.warning('Vote acceptance could not be confirmed')
+            abort(503)
+
 
     resp = make_response(render_template(
         'index.html',
@@ -48,4 +56,4 @@ def hello():
 
 
 if __name__ == "__main__":
-    app.run(host='0.0.0.0', port=80, debug=True, threaded=True)
+    app.run(host='0.0.0.0', port=80, threaded=True)

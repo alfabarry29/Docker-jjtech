@@ -1,1 +1,9 @@
-node_modules/
+**
+!package.json
+!package-lock.json
+!server.js
+!views/
+!views/index.html
+!views/app.js
+!views/stylesheets/
+!views/stylesheets/style.css
