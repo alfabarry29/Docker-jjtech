@@ -47,8 +47,8 @@ def inventory(kind,project):
     return result.stdout.split()
 
 def inspect(kind,name):
-    platform_args = ['--platform', ARCH] if kind == 'image' else []
-    return json.loads(call(['docker', kind, 'inspect', *platform_args, name]).stdout)[0]
+    # Runner Docker CLIs may lack `image inspect --platform`; callers assert the image architecture.
+    return json.loads(call(['docker', kind, 'inspect', name]).stdout)[0]
 
 def ownership(kind,project,ident):
     assert ident not in protected[kind], (kind,ident)

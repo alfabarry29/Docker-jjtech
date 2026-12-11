@@ -74,7 +74,6 @@ def environment(static_only):
         (['docker', 'compose', 'up'], ('--pull', '--no-build', '--force-recreate')),
         (['docker', 'buildx', 'build'], ('--metadata-file', '--load', '--platform')),
         (['docker', 'image', 'save'], ('--platform',)),
-        (['docker', 'image', 'inspect'], ('--platform',)),
     ):
         help_text = q.call([*command, '--help']).stdout
         assert all(flag in help_text for flag in flags), command
