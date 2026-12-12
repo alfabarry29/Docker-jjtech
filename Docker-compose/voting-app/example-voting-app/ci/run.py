@@ -263,8 +263,28 @@ def functional():
         vote_port.bind(('127.0.0.1', 15002))
         result_port.bind(('127.0.0.1', 15003))
     def core(stack):
-        recovery.test(stack)
-        persistence.verify(stack)
+        override = json.loads(stack.path.read_text())
+        vote = override['services']['vote']
+        command = q.inspect('image', q.IMAGES['vote']['reference'])['Config']['Cmd']
+        assert command[0] == 'gunicorn'
+        vote['command'] = [*command, '--config', '/diagnostics/gunicorn.py']
+        vote['volumes'] = [{'type': 'bind', 'source': str(q.LAB / q.APP / 'ci/trace_gunicorn.py'),
+                            'target': '/diagnostics/gunicorn.py', 'read_only': True}]
+        stack.path.write_text(json.dumps(override))
+        try:
+            for name, check in (('recovery', recovery.test), ('postgres_lifecycle', persistence.verify)):
+                try:
+                    check(stack)
+                except Exception as error:
+                    stack.record['checks'][name + '_error'] = repr(error)
+        finally:
+            output = q.call(['docker', 'logs', '--tail', '4000', stack.service('vote')])
+            trace = [json.loads(line.removeprefix('REDIS_DIAG '))
+                     for line in (output.stdout + '\n' + output.stderr).splitlines()
+                     if line.startswith('REDIS_DIAG ')]
+            q.save('redis-monotonic-trace', trace)
+            if not trace:
+                stack.record['checks']['redis_diagnostic_error'] = 'No Gunicorn probe events recorded'
     errors = []
     for name, file, suite, services in (
         ('core', APP_FILE, core, CORE),
