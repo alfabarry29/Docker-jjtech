@@ -1,20 +1,14 @@
 var express = require('express'),
-    async = require('async'),
-    pg = require('pg'),
+    fs = require('fs'),
     { Pool } = require('pg'),
-    path = require('path'),
-    cookieParser = require('cookie-parser'),
-    bodyParser = require('body-parser'),
-    methodOverride = require('method-override'),
     app = express(),
+    path = require('path'),
     server = require('http').Server(app),
     io = require('socket.io')(server);
 
-io.set('transports', ['polling']);
-
 var port = process.env.PORT || 4000;
 
-io.sockets.on('connection', function (socket) {
+io.on('connection', function (socket) {
 
   socket.emit('message', { text : 'Welcome!' });
 
@@ -23,41 +17,50 @@ io.sockets.on('connection', function (socket) {
   });
 });
 
-var pool = new pg.Pool({
-  connectionString: 'postgres://postgres:postgres@db/postgres'
+var passwordFile = process.env.POSTGRES_PASSWORD_FILE;
+var pool = new Pool({
+  host: 'db',
+  user: 'postgres',
+  database: 'postgres',
+  password: passwordFile
+    ? fs.readFileSync(passwordFile, 'utf8').replace(/\n+$/, '')
+    : process.env.POSTGRES_PASSWORD,
+  connectionTimeoutMillis: 2000,
+  statement_timeout: 2000
 });
 
-async.retry(
-  {times: 1000, interval: 1000},
-  function(callback) {
-    pool.connect(function(err, client, done) {
-      if (err) {
-        console.error("Waiting for db");
-      }
-      callback(err, client);
-    });
-  },
-  function(err, client) {
-    if (err) {
-      return console.error("Giving up");
+var ready = false;
+var lastError;
+var pollTimer;
+var stopping = false;
+
+pool.on('error', function () {
+  ready = false;
+});
+
+async function getVotes() {
+  try {
+    var result = await pool.query('SELECT vote, COUNT(id) AS count FROM votes GROUP BY vote');
+    ready = true;
+    lastError = undefined;
+    io.sockets.emit('scores', JSON.stringify(collectVotesFromResult(result)));
+  } catch (err) {
+    ready = false;
+    var code = err.code || err.name;
+    if (lastError !== code) {
+      console.error(code === '42P01' ? 'Waiting for votes schema' : 'Waiting for database (' + code + ')');
+      lastError = code;
     }
-    console.log("Connected to db");
-    getVotes(client);
+  } finally {
+    if (!stopping) {
+      pollTimer = setTimeout(getVotes, 1000);
+    }
   }
-);
-
-function getVotes(client) {
-  client.query('SELECT vote, COUNT(id) AS count FROM votes GROUP BY vote', [], function(err, result) {
-    if (err) {
-      console.error("Error performing query: " + err);
-    } else {
-      var votes = collectVotesFromResult(result);
-      io.sockets.emit("scores", JSON.stringify(votes));
-    }
-
-    setTimeout(function() {getVotes(client) }, 1000);
-  });
 }
+
+app.get('/healthz', function (req, res) {
+  res.sendStatus(ready ? 200 : 503);
+});
 
 function collectVotesFromResult(result) {
   var votes = {a: 0, b: 0};
@@ -69,16 +72,7 @@ function collectVotesFromResult(result) {
   return votes;
 }
 
-app.use(cookieParser());
-app.use(bodyParser());
-app.use(methodOverride('X-HTTP-Method-Override'));
-app.use(function(req, res, next) {
-  res.header("Access-Control-Allow-Origin", "*");
-  res.header("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept");
-  res.header("Access-Control-Allow-Methods", "PUT, GET, POST, DELETE, OPTIONS");
-  next();
-});
-
+app.use(express.urlencoded({ extended: false }));
 app.use(express.static(__dirname + '/views'));
 
 app.get('/', function (req, res) {
@@ -88,4 +82,19 @@ app.get('/', function (req, res) {
 server.listen(port, function () {
   var port = server.address().port;
   console.log('App running on port ' + port);
+  getVotes();
 });
+
+function shutdown() {
+  if (stopping) return;
+  stopping = true;
+  clearTimeout(pollTimer);
+  io.close(function () {
+    // Engine.IO can retain timers for clients that stopped polling.
+    pool.end().then(() => process.exit(0), () => process.exit(1));
+  });
+  server.closeAllConnections();
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

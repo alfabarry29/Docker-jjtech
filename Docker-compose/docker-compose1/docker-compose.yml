@@ -1,11 +1,11 @@
+name: jjtech-lab-web-db
+
   
-version: '3'
 services:
   web:
     build: ./
     ports:
-      - 8080:80
-    container_name: nginx
+      - "127.0.0.1:18080:80"
     volumes:
       - jjtech-volume:/opt
     networks:
@@ -15,9 +15,10 @@ services:
 
   mysql:
     image: mysql
-    ports: 
-      - 3306
-    container_name: mysql
+    environment:
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/mysql_root_password
+    secrets:
+      - mysql_root_password
     volumes:
       - data:/var/lib/mysql
     networks:
@@ -30,4 +31,6 @@ volumes:
   jjtech-volume:
   data:
 
-  
+secrets:
+  mysql_root_password:
+    file: "${MYSQL_ROOT_PASSWORD_PATH:?Set MYSQL_ROOT_PASSWORD_PATH to an absolute secret file path}"

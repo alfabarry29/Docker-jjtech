@@ -1,21 +1,18 @@
+name: jjtech-lab-tower
 
-version: "3.9"
 services:
   nginx:
     build:
       context: ./
       dockerfile: Dockerfile
-    container_name: nginx
     healthcheck:
-      test: ["CMD", "curl", "http://localhost:8081"]
-      interval: 1m30s
-      timeout: 30s
-      retries: 5
-      start_period: 30s 
+      test: ["CMD", "curl", "-fsS", "--max-time", "2", "http://127.0.0.1:80/"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
     ports:
-      - 8081:80
-    depends_on:
-      - jenkins
+      - "127.0.0.1:18081:80"
     volumes:
       - nginx:/opt
     networks:
@@ -24,14 +21,14 @@ services:
   jenkins:
     image: jenkins/jenkins
     ports:
-      - 8585:8080
+      - "127.0.0.1:18585:8080"
     # networks:
     #   - frontier
     
   sonarqube:
     image: sonarqube
     ports:
-      - 8082:9000
+      - "127.0.0.1:18082:9000"
     volumes:
       - data:/opt/sonarqube/data
       - logs:/opt/sonarqube/logs
@@ -41,7 +38,7 @@ services:
   nexus:
     image: dockette/nexus
     ports:
-      - 9000:8081
+      - "127.0.0.1:19000:8081"
     networks:
       - frontier
 networks:
@@ -51,5 +48,3 @@ volumes:
   data:
   logs:
   nginx:
-name: tower-project
-  

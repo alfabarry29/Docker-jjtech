@@ -1,0 +1,16 @@
+services:
+  vote:
+    build:
+      context: ./vote
+      target: dev
+    volumes:
+      - ./vote:/usr/local/app:ro
+  result:
+    build:
+      context: ./result
+      target: dev
+    volumes:
+      - ./result/server.js:/usr/local/app/server.js:ro
+      - ./result/views/app.js:/usr/local/app/views/app.js:ro
+      - ./result/views/index.html:/usr/local/app/views/index.html:ro
+      - ./result/views/stylesheets:/usr/local/app/views/stylesheets:ro
