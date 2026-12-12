@@ -133,8 +133,19 @@ class Stack:
                     expected = {image['engine_id'], image.get('configuration_digest'), image.get('platform_manifest'),
                                 *(digest.rsplit('@', 1)[-1] for digest in image['repo_digests'])}
                     expected.discard(None)
-                    assert obj['Config']['Labels']['com.docker.compose.image'] in expected, service
-                    assert obj['Image'] in expected, (service, obj['Image'], expected)
+                    compose_image = obj['Config']['Labels'].get('com.docker.compose.image')
+                    if service in ('legacy-vote', 'legacy-worker'):
+                        descriptor = obj.get('ImageManifestDescriptor') or {}
+                        observed = {'service': service, 'pinned_reference': image['reference'],
+                                    'engine_id': image['engine_id'], 'compose_image': compose_image,
+                                    'container_image': obj['Image'],
+                                    'container_manifest': descriptor.get('digest'),
+                                    'expected': sorted(expected)}
+                        assert not descriptor or descriptor['digest'] == image['platform_manifest'], observed
+                        assert compose_image in expected and obj['Image'] in expected, observed
+                    else:
+                        assert compose_image in expected, service
+                        assert obj['Image'] in expected, (service, obj['Image'], expected)
                     entry['compose_image_id'] = obj['Config']['Labels']['com.docker.compose.image']
                     entry['image_manifest_descriptor'] = obj.get('ImageManifestDescriptor')
                 else:

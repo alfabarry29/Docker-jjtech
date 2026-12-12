@@ -239,6 +239,39 @@ def build_images():
 
 
 
+def registry_document(reference, expected):
+    raw = subprocess.check_output(
+        ['docker', 'buildx', 'imagetools', 'inspect', '--raw', reference], timeout=90)
+    for data in (raw, raw.removesuffix(b'\n')):
+        if 'sha256:' + hashlib.sha256(data).hexdigest() == expected:
+            return json.loads(data)
+    raise AssertionError(f'Registry document does not match {expected}')
+
+
+def migration_fixture_record(reference):
+    repository, pin = reference.rsplit('@', 1)
+    index = image_digest(pin)
+    os_name, arch = q.ARCH.split('/')
+    document = registry_document(reference, index)
+    assert document['mediaType'] in ('application/vnd.oci.image.index.v1+json',
+                                     'application/vnd.docker.distribution.manifest.list.v2+json')
+    native = [entry for entry in document['manifests']
+              if entry.get('platform', {}).get('os') == os_name
+              and entry.get('platform', {}).get('architecture') == arch]
+    assert len(native) == 1, 'Pinned fixture must select exactly one native manifest'
+    child = image_digest(native[0]['digest'])
+    manifest = registry_document(f'{repository}@{child}', child)
+    assert manifest['mediaType'] == native[0]['mediaType'] and manifest['mediaType'] in (
+        'application/vnd.oci.image.manifest.v1+json',
+        'application/vnd.docker.distribution.manifest.v2+json')
+    config = image_digest(manifest['config']['digest'])
+    record = image_record(reference)
+    assert reference in record['repo_digests'], 'Local fixture does not carry the pinned repository digest'
+    assert record['engine_id'] in {index, child, config}, 'Engine ID is outside the pinned native fixture'
+    record.update(index_digest=index, platform_manifest=child, configuration_digest=config)
+    return record
+
+
 def migration_test():
     # The pinned upstream worker expects the historical test credential.
     # Give the fresh migration stack a separate file and volume.
@@ -251,7 +284,7 @@ def migration_test():
         for service, reference in LEGACY.items():
             if q.call(['docker', 'image', 'inspect', reference], check=False).returncode:
                 q.call(['docker', 'pull', '--platform', q.ARCH, reference], limit=240, safe=True)
-            q.IMAGES[service] = image_record(reference)
+            q.IMAGES[service] = migration_fixture_record(reference)
         q.save('migration-fixtures', {service: q.IMAGES[service] for service in LEGACY})
         q.execute(APP_FILE, migration.migration, (*CORE, *LEGACY), 'migration')
     finally:
