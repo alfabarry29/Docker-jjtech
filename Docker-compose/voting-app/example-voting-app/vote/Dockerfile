@@ -14,7 +14,7 @@ USER 10001:10001
 CMD ["python", "app.py"]
 
 FROM base AS final
-COPY app.py queue_admin.py ./
+COPY app.py queue_admin.py queue_producer.py ./
 COPY templates/ ./templates/
 COPY static/ ./static/
 USER 10001:10001
