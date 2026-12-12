@@ -2,6 +2,7 @@
 !requirements.txt
 !app.py
 !queue_admin.py
+!queue_producer.py
 !templates/
 !templates/index.html
 !static/

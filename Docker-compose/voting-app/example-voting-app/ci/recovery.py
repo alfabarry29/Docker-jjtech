@@ -13,14 +13,16 @@ GROUP = 'vote-workers'
 
 def redis_outage_probe():
     start = time.monotonic()
+    disposition = None
     try:
         status, _ = q.http(15002, data=b'vote=a', cookie='redis-unavailable', timeout=25)
     except urllib.error.HTTPError as exc:
         status = exc.code
+        disposition = exc.headers.get('X-Vote-Acceptance') if exc.headers else None
     except TimeoutError as exc:
         elapsed = time.monotonic() - start
         raise RuntimeError(f'Vote did not respond during Redis interruption after {elapsed:.2f}s') from exc
-    return {'status': status, 'seconds': round(time.monotonic() - start, 3)}
+    return {'status': status, 'seconds': round(time.monotonic() - start, 3), 'disposition': disposition}
 
 
 def test(st):
@@ -185,13 +187,16 @@ def test(st):
     try:
         outage_probe = redis_outage_probe()
         checks['redis_outage_http'] = outage_probe
-        assert outage_probe['status'] == 503 and outage_probe['seconds'] <= 25, outage_probe
+        assert (outage_probe['status'] == 503 and outage_probe['seconds'] <= 25
+                and outage_probe['disposition'] == 'not-sent'), outage_probe
     except Exception as error:
         checks['redis_outage_http_error'] = repr(error)
     finally:
         st.control('start','redis')
     q.health(st,'redis')
-    assert redis('XRANGE',STREAM,'-','+')==before
+    restored = redis('XRANGE',STREAM,'-','+')
+    checks['redis_restored_backlog'] = {'expected': before, 'observed': restored, 'pending': pending()}
+    assert restored==before
     persistence=redis('CONFIG','GET','appendonly','appendfsync')
     st.control('start','worker')
     save_case('redis-restart-and-backlog-recovery',47,{'accepted_backlog':before,'before_restart_telemetry':monitor,'persistence':persistence})
