@@ -2,12 +2,25 @@ import concurrent.futures
 from contextlib import contextmanager
 import json
 import subprocess
+import time
 import urllib.error
 
 import qualify as q
 
 STREAM = 'votes-stream'
 GROUP = 'vote-workers'
+
+
+def redis_outage_probe():
+    start = time.monotonic()
+    try:
+        status, _ = q.http(15002, data=b'vote=a', cookie='redis-unavailable', timeout=25)
+    except urllib.error.HTTPError as exc:
+        status = exc.code
+    except TimeoutError as exc:
+        elapsed = time.monotonic() - start
+        raise RuntimeError(f'Vote did not respond during Redis interruption after {elapsed:.2f}s') from exc
+    return {'status': status, 'seconds': round(time.monotonic() - start, 3)}
 
 
 def test(st):
@@ -169,17 +182,18 @@ def test(st):
     monitor=json.loads(st.exec('vote','python','queue_admin.py').stdout)
     assert monitor['lag']==25
     st.control('kill','redis','--signal','KILL')
-    try:
-        submit('redis-unavailable')
-        raise AssertionError('Vote was reported accepted while Redis was down')
-    except urllib.error.HTTPError as exc:
-        assert exc.code==503
+    outage_probe = redis_outage_probe()
+    checks['redis_outage_http'] = outage_probe
+    assert outage_probe['status'] == 503, outage_probe
     st.control('start','redis')
     q.health(st,'redis')
     assert redis('XRANGE',STREAM,'-','+')==before
     persistence=redis('CONFIG','GET','appendonly','appendfsync')
     st.control('start','worker')
     save_case('redis-restart-and-backlog-recovery',47,{'accepted_backlog':before,'before_restart_telemetry':monitor,'persistence':persistence})
+    assert not ledger('redis-unavailable')
+    assert sql("SELECT count(*) FROM vote_events WHERE voter_id='redis-unavailable';") == '0'
+    checks['redis_outage_http']['durable_effects'] = 0
     checks['fault_ledgers']=st.name+'-fault-ledgers.json'
     checks['reconciled_cases']=list(cases)
     checks['durable_events']=47
