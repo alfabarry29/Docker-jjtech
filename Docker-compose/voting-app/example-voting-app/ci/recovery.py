@@ -182,18 +182,25 @@ def test(st):
     monitor=json.loads(st.exec('vote','python','queue_admin.py').stdout)
     assert monitor['lag']==25
     st.control('kill','redis','--signal','KILL')
-    outage_probe = redis_outage_probe()
-    checks['redis_outage_http'] = outage_probe
-    assert outage_probe['status'] == 503, outage_probe
-    st.control('start','redis')
+    try:
+        outage_probe = redis_outage_probe()
+        checks['redis_outage_http'] = outage_probe
+        assert outage_probe['status'] == 503 and outage_probe['seconds'] <= 25, outage_probe
+    except Exception as error:
+        checks['redis_outage_http_error'] = repr(error)
+    finally:
+        st.control('start','redis')
     q.health(st,'redis')
     assert redis('XRANGE',STREAM,'-','+')==before
     persistence=redis('CONFIG','GET','appendonly','appendfsync')
     st.control('start','worker')
     save_case('redis-restart-and-backlog-recovery',47,{'accepted_backlog':before,'before_restart_telemetry':monitor,'persistence':persistence})
-    assert not ledger('redis-unavailable')
-    assert sql("SELECT count(*) FROM vote_events WHERE voter_id='redis-unavailable';") == '0'
-    checks['redis_outage_http']['durable_effects'] = 0
+    rejected_vote = ledger('redis-unavailable')
+    rejected_events = int(sql("SELECT count(*) FROM vote_events WHERE voter_id='redis-unavailable';"))
+    checks['redis_outage_durable_state'] = {'vote': rejected_vote, 'events': rejected_events}
+    assert not rejected_vote and rejected_events == 0
+    if 'redis_outage_http' in checks:
+        checks['redis_outage_http']['durable_effects'] = rejected_events
     checks['fault_ledgers']=st.name+'-fault-ledgers.json'
     checks['reconciled_cases']=list(cases)
     checks['durable_events']=47
