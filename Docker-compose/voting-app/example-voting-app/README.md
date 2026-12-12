@@ -8,13 +8,32 @@ Download [Docker Desktop](https://www.docker.com/products/docker-desktop) for Ma
 
 This solution uses Python, Node.js, .NET, with Redis for messaging and Postgres for storage.
 
+The Postgres password is read from a secret file. Create it once (the `.secrets/` folder is git-ignored), or point `POSTGRES_PASSWORD_PATH` at your own file:
+
+```shell
+mkdir -p .secrets
+openssl rand -base64 32 > .secrets/postgres_password
+```
+
 Run in this directory to build and run the app:
 
 ```shell
 docker compose up
 ```
 
-The `vote` app will be running at [http://localhost:5000](http://localhost:5000), and the `results` will be at [http://localhost:5001](http://localhost:5001).
+The `vote` app will be running at [http://localhost:15002](http://localhost:15002), and the `results` will be at [http://localhost:15003](http://localhost:15003).
+
+To reload `vote` and `result` when you edit their source, add the dev overlay:
+
+```shell
+docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
+```
+
+To seed 3000 test votes, run `docker compose --profile seed up seed`. To run the browser test, run `docker compose -f result/docker-compose.test.yml up --build --exit-code-from sut`.
+
+Postgres data lives in the `db-data-streams` volume. Votes in the older `db-data` volume are not migrated automatically.
+
+`docker-stack.yml`, `docker-compose.images.yml` and `k8s-specifications/` still run the prebuilt `dockersamples/*` images, not the code in this folder.
 
 Alternately, if you want to run it on a [Docker Swarm](https://docs.docker.com/engine/swarm/), first make sure you have a swarm. If you don't, run:
 
