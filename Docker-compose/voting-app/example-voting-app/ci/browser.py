@@ -1,4 +1,5 @@
 import json
+import re
 
 import qualify as q
 
@@ -49,8 +50,16 @@ def browser(st):
     assert c['seed_exit']['result']['exit']==0
     out=q.call(['docker','logs',st.service('seed')])
     (q.E/(st.name+'-seed-complete.log')).write_text(out.stdout+out.stderr)
-    assert (out.stdout+out.stderr).count('Complete requests:      1000')==3
-    c['seed_ledger']=q.wait('3,000 new seeded outcomes',lambda:q.pg(st,'SELECT count(*) FROM votes;')=='3006' and q.redis(st,'XLEN','votes-stream')=='0',380)
+    seed_output = out.stdout + out.stderr
+    assert re.findall(r'^Complete requests:\s+(\d+)$', seed_output, re.M) == ['1000'] * 3
+    assert re.findall(r'^Failed requests:\s+(\d+)$', seed_output, re.M) == ['0'] * 3
+    assert all(int(count) == 0 for count in re.findall(r'^Non-2xx responses:\s+(\d+)$', seed_output, re.M))
+    c['seed_successful_requests'] = 3000
+    def seed_reconciled():
+        count = q.pg(st, 'SELECT count(*) FROM votes;')
+        depth = st.exec('redis', 'redis-cli', 'XLEN', 'votes-stream').stdout.strip()
+        return {'logical_votes': 3006, 'stream_entries': 0} if (count, depth) == ('3006', '0') else None
+    c['seed_ledger'] = q.wait('3,000 new seeded outcomes', seed_reconciled, 380)
     c['durable_options']=q.pg(st,'SELECT vote,count(*) FROM votes GROUP BY vote ORDER BY vote;')
     c['durable_accepted_events']=q.pg(st,'SELECT count(*) FROM vote_events;')
     assert c['durable_options']=='a|2003\nb|1003' and c['durable_accepted_events']=='3007'

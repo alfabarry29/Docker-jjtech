@@ -214,10 +214,10 @@ def wait(label,fn,limit=90):
         time.sleep(1)
     raise RuntimeError(f'{label} timed out (last={last})')
 
-def http(port,path='/',data=None,cookie=None):
+def http(port,path='/',data=None,cookie=None,timeout=4):
     headers={'Cookie':'voter_id='+cookie} if cookie else {}
     req=urllib.request.Request(f'http://127.0.0.1:{port}'+path,data=data,headers=headers)
-    with urllib.request.urlopen(req,timeout=4) as r:
+    with urllib.request.urlopen(req,timeout=timeout) as r:
         return r.status,r.read(192000).decode(errors='replace')
 def state(st,name,health=None):
     obj=inspect('container',st.service(name))['State']
