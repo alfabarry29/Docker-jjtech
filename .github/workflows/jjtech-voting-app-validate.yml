@@ -8,11 +8,8 @@ on:
       - Docker-compose/voting-app/example-voting-app/**
       - .github/workflows/jjtech-voting-app-validate.yml
   pull_request:
-    paths:
-      - Docker-compose/docker-compose.yaml
-      - Docker-compose/docker-compose1/**
-      - Docker-compose/voting-app/example-voting-app/**
-      - .github/workflows/jjtech-voting-app-validate.yml
+    branches:
+      - master
   workflow_dispatch:
 
 permissions:
